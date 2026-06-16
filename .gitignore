@@ -1,0 +1,7 @@
+# Build output — the compiler is built from source per-environment, not committed.
+/target/
+# Staged compiler binary — built+copied into bin/ by the build-* wrappers, never committed.
+/bin/pysub-compiler
+**/*.rs.bk
+*.tmp
+.DS_Store

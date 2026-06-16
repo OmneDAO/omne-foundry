@@ -1,5 +1,8 @@
-[package]
-name = "omne-foundry"
-version = "0.2.0"
-edition = "2021"
-publish = false
+# Omne Foundry — the canonical contract toolchain.
+#
+# Houses the pysub-compiler SOURCE (moved here from smart-contract-workshop so
+# the dev/test toolchain is byte-identical to production: same source, same
+# pinned deps, built per-environment rather than shipped as a platform binary).
+[workspace]
+members = ["compiler"]
+resolver = "2"

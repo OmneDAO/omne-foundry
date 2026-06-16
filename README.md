@@ -1,33 +1,42 @@
 # Omne Foundry
 
-Local, reproducible toolchain drop for Omne contracts. Currently ships the
-`pysub-compiler` built from `smart-contract-workshop/compiler`, staged here so
-we always know which binary we're using.
+The canonical contract toolchain for Omne. Houses the `pysub-compiler` **source**
+(in [`compiler/`](compiler/)) and builds it from source per-environment.
 
-## Current binary
-- Source: `smart-contract-workshop/compiler`
-- Built: `cargo build -p pysub-compiler --release`
-- Installed: `bin/pysub-compiler`
+This is deliberate: dev, test, and production all build the compiler from the
+same crate here. There is no separate "platform binary" that drifts from what
+contracts are authored against — the toolchain is byte-identical across
+environments, differing only in uptime/SLA guarantees, never in code.
+
+## Layout
+- `compiler/` — the `pysub-compiler` crate (moved here from
+  `smart-contract-workshop`; depends on `axiom-runtime` via path).
+- `bin/` — build wrappers (`build-bxt`, `build-blox-pay`). They build the
+  compiler from `compiler/` and stage the binary at `bin/pysub-compiler`
+  (git-ignored — always built, never committed).
+
+## Build the compiler
+```
+cargo build -p pysub-compiler --release
+```
+Produces `target/release/pysub-compiler`.
 
 ## Usage
-- Add to PATH for this shell:
-  - `export PATH="$(pwd)/bin:$PATH"` (run from repo root)
-- Or prefix commands:
-  - `PYSUBC=$(pwd)/bin/pysub-compiler scripts/build_bxt_contract.sh --profile release`
+- Add the staged binary to PATH for this shell (after a wrapper run, or copy it
+  yourself): `export PATH="$(pwd)/bin:$PATH"` (run from repo root)
+- Or point a build script at the freshly built binary:
+  - `PYSUBC=$(pwd)/target/release/pysub-compiler scripts/build_bxt_contract.sh --profile release`
 
 ## Build BXT Wasm
 - `bin/build-bxt --blox-root /path/to/Blox --profile release`
 - Optional metadata signing:
   - `bin/build-bxt --blox-root /path/to/Blox --signing-key /path/to/key`
 
+The wrapper builds `pysub-compiler` from `compiler/`, stages it into
+`bin/pysub-compiler`, then invokes the Blox build script with `PYSUBC` pointed
+at it.
+
 ## Build Blox Pay Wasm
 - `bin/build-blox-pay --blox-root /path/to/Blox --profile release`
 - Optional metadata signing:
   - `bin/build-blox-pay --blox-root /path/to/Blox --signing-key /path/to/key`
-
-## Rebuild instructions
-1) `cd smart-contract-workshop`
-2) `cargo build -p pysub-compiler --release`
-3) `cp target/release/pysub-compiler ../omne-foundry/bin/pysub-compiler`
-
-Keep this directory as the canonical place to grab the compiler when building Omne contracts.
