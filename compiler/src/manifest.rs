@@ -330,6 +330,7 @@ pub fn compile_manifest_to_ir(path: &Path) -> Result<IrModule, ManifestCompileEr
             IrParam { name: "memo".to_string(), ty: ValueType::I32 },
         ],
         return_type: Some(ValueType::I64),
+        reference_return_bytes: None,
         body: IrFunctionBody::Return {
             value: Some(IrExpr::ConstI64(0)),
         },
@@ -476,8 +477,18 @@ fn lower_function(
         name: name.to_string(),
         params,
         return_type,
+        reference_return_bytes: reference_return_bytes(&function.return_type),
         body: IrFunctionBody::Block { locals, body },
     })
+}
+
+/// Address returns surface their 32 bytes through the `omne_return_data` host
+/// channel. (bytes/string are dynamically sized and not yet handled.)
+fn reference_return_bytes(ty: &Option<DslType>) -> Option<u32> {
+    match ty {
+        Some(DslType::Address) => Some(32),
+        _ => None,
+    }
 }
 
 fn lower_params(
