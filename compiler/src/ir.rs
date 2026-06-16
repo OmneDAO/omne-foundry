@@ -126,6 +126,12 @@ pub struct Function {
     pub name: String,
     pub params: Vec<Param>,
     pub return_type: Option<ValueType>,
+    /// For reference-typed returns (address), the byte length the function
+    /// surfaces through the `omne_return_data` host channel so callers receive
+    /// the value bytes rather than the bare linear-memory pointer. The scalar
+    /// wasm return stays the pointer. `None` for scalar returns. Only `address`
+    /// (32 bytes) is set today; dynamically-sized bytes/string are TODO.
+    pub reference_return_bytes: Option<u32>,
     pub body: FunctionBody,
 }
 
@@ -501,14 +507,26 @@ fn lower_function(function: &AstFunction, contract: Option<&str>) -> Result<Func
     };
 
     let return_type = function.return_type.as_ref().map(convert_type);
+    let reference_return_bytes = reference_return_bytes(&function.return_type);
     let body = lower_statements(&function.body, &param_lookup, return_type, &function_name)?;
 
     Ok(Function {
         name: function.name.as_str().to_owned(),
         params,
         return_type,
+        reference_return_bytes,
         body,
     })
+}
+
+/// Reference-typed returns surface their bytes through the `omne_return_data`
+/// host channel. Address values are a fixed 32 bytes. (bytes/string are
+/// dynamically sized and not yet handled.)
+fn reference_return_bytes(ty: &Option<Type>) -> Option<u32> {
+    match ty {
+        Some(Type::Primitive(PrimitiveType::Address)) => Some(32),
+        _ => None,
+    }
 }
 
 fn lower_statements(

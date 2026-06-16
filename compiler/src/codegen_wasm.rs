@@ -60,7 +60,13 @@ pub fn emit_wasm(ir_module: &IrModule) -> Vec<u8> {
 
     let mut next_type_index: u32 = 0;
 
-    let needs_memory = module_needs_memory(ir_module);
+    // A reference-returning function (address) pushes its value bytes through
+    // omne_return_data, which reads linear memory — so the module needs memory
+    // even if nothing else in it would.
+    let needs_return_data = bindings
+        .iter()
+        .any(|binding| binding.function.reference_return_bytes.is_some());
+    let needs_memory = module_needs_memory(ir_module) || needs_return_data;
     if needs_memory {
         let max_end = ir_module
             .data_segments
@@ -111,7 +117,26 @@ pub fn emit_wasm(ir_module: &IrModule) -> Vec<u8> {
         host_function_indices.insert(*host_function, function_index);
     }
 
-    let imported_function_count = host_function_indices.len() as u32;
+    // Import the Omne return-data host channel when any function returns a
+    // reference type. The function still returns its linear-memory pointer as
+    // the scalar result; omne_return_data carries the value bytes to the RPC
+    // layer (and the SDK), which would otherwise see only the bare pointer.
+    let return_data_fn_index = if needs_return_data {
+        let type_index = next_type_index;
+        append_function_type(&mut type_section, &[ValueType::I32, ValueType::I32], None);
+        next_type_index += 1;
+        import_section.import(
+            "omne_host",
+            "omne_return_data",
+            EntityType::Function(type_index),
+        );
+        Some(host_function_indices.len() as u32)
+    } else {
+        None
+    };
+
+    let imported_function_count =
+        host_function_indices.len() as u32 + if needs_return_data { 1 } else { 0 };
 
     let mut defined_type_indices = Vec::with_capacity(bindings.len());
     let mut defined_function_indices = HashMap::new();
@@ -147,6 +172,7 @@ pub fn emit_wasm(ir_module: &IrModule) -> Vec<u8> {
             &mut body,
             &host_function_indices,
             &defined_function_indices,
+            return_data_fn_index,
         );
         body.instruction(&Instruction::End);
         code_section.function(&body);
@@ -229,19 +255,43 @@ fn emit_function_body(
     body: &mut WasmFunction,
     host_function_indices: &HashMap<HostFunction, u32>,
     defined_function_indices: &HashMap<String, u32>,
+    return_data_fn_index: Option<u32>,
 ) {
     match &function.body {
         FunctionBody::Return { value } => {
-            if let Some(expr) = value {
-                emit_expr(expr, body, host_function_indices, defined_function_indices);
+            if let (true, Some(rd_index)) =
+                (function.reference_return_bytes.is_some(), return_data_fn_index)
+            {
+                // One scratch i32 local for the pointer; params occupy 0..P.
+                let scratch = function.params.len() as u32;
+                *body = WasmFunction::new(vec![(1, ValType::I32)]);
+                if let Some(expr) = value {
+                    emit_expr(expr, body, host_function_indices, defined_function_indices);
+                    emit_return_reference(body, scratch, rd_index);
+                } else {
+                    body.instruction(&Instruction::Return);
+                }
+            } else {
+                if let Some(expr) = value {
+                    emit_expr(expr, body, host_function_indices, defined_function_indices);
+                }
+                body.instruction(&Instruction::Return);
             }
-            body.instruction(&Instruction::Return);
         }
         FunctionBody::Block { locals, body: stmts } => {
             let mut locals_builder = Vec::new();
             for local in locals {
                 locals_builder.push((1, convert_type(local.ty)));
             }
+            // For a reference-returning function, append a scratch i32 local to
+            // hold the return pointer across the omne_return_data call.
+            let scratch_local = if function.reference_return_bytes.is_some() {
+                let index = (function.params.len() + locals.len()) as u32;
+                locals_builder.push((1, ValType::I32));
+                Some(index)
+            } else {
+                None
+            };
             *body = WasmFunction::new(locals_builder);
             let mut loop_stack = Vec::new();
             emit_statements(
@@ -252,10 +302,42 @@ fn emit_function_body(
                 host_function_indices,
                 defined_function_indices,
                 &mut loop_stack,
+                scratch_local,
+                return_data_fn_index,
             );
             body.instruction(&Instruction::Return);
         }
     }
+}
+
+/// At a reference-typed return, the value pointer is on the stack. Reference
+/// values (address/bytes) are stored length-prefixed in linear memory:
+/// `[u32 LE length][payload]`, and map_get returns a pointer to that buffer. So
+/// surface the PAYLOAD — `omne_return_data(ptr + 4, *ptr)` — skipping the 4-byte
+/// length header; copying `[ptr, 32)` would capture the header plus a truncated
+/// payload. A null pointer (not-found) yields empty return-data rather than
+/// reading offset 0. The scalar return stays the pointer.
+fn emit_return_reference(body: &mut WasmFunction, scratch: u32, return_data_fn_index: u32) {
+    body.instruction(&Instruction::LocalSet(scratch));
+    body.instruction(&Instruction::LocalGet(scratch));
+    body.instruction(&Instruction::I32Eqz);
+    body.instruction(&Instruction::If(BlockType::Empty));
+    body.instruction(&Instruction::Else);
+    // payload address = ptr + 4 (skip the u32 length header)
+    body.instruction(&Instruction::LocalGet(scratch));
+    body.instruction(&Instruction::I32Const(4));
+    body.instruction(&Instruction::I32Add);
+    // payload length = u32 stored at ptr
+    body.instruction(&Instruction::LocalGet(scratch));
+    body.instruction(&Instruction::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    body.instruction(&Instruction::Call(return_data_fn_index));
+    body.instruction(&Instruction::End);
+    body.instruction(&Instruction::LocalGet(scratch));
+    body.instruction(&Instruction::Return);
 }
 
 fn emit_statements(
@@ -266,6 +348,8 @@ fn emit_statements(
     host_function_indices: &HashMap<HostFunction, u32>,
     defined_function_indices: &HashMap<String, u32>,
     loop_stack: &mut Vec<LoopLabels>,
+    scratch_local: Option<u32>,
+    return_data_fn_index: Option<u32>,
 ) {
     for stmt in stmts {
         emit_statement(
@@ -276,6 +360,8 @@ fn emit_statements(
             host_function_indices,
             defined_function_indices,
             loop_stack,
+            scratch_local,
+            return_data_fn_index,
         );
     }
 }
@@ -288,6 +374,8 @@ fn emit_statement(
     host_function_indices: &HashMap<HostFunction, u32>,
     defined_function_indices: &HashMap<String, u32>,
     loop_stack: &mut Vec<LoopLabels>,
+    scratch_local: Option<u32>,
+    return_data_fn_index: Option<u32>,
 ) {
     match stmt {
         Stmt::Let { local, value } | Stmt::Assign { local, value } => {
@@ -329,8 +417,14 @@ fn emit_statement(
         Stmt::Return { value } => {
             if let Some(expr) = value {
                 emit_expr(expr, body, host_function_indices, defined_function_indices);
+                if let (Some(scratch), Some(rd_index)) = (scratch_local, return_data_fn_index) {
+                    emit_return_reference(body, scratch, rd_index);
+                } else {
+                    body.instruction(&Instruction::Return);
+                }
+            } else {
+                body.instruction(&Instruction::Return);
             }
-            body.instruction(&Instruction::Return);
         }
         Stmt::If {
             condition,
@@ -348,6 +442,8 @@ fn emit_statement(
                 host_function_indices,
                 defined_function_indices,
                 loop_stack,
+                scratch_local,
+                return_data_fn_index,
             );
             if !else_body.is_empty() {
                 body.instruction(&Instruction::Else);
@@ -359,6 +455,8 @@ fn emit_statement(
                     host_function_indices,
                     defined_function_indices,
                     loop_stack,
+                    scratch_local,
+                    return_data_fn_index,
                 );
             }
             body.instruction(&Instruction::End);
@@ -381,6 +479,8 @@ fn emit_statement(
                 host_function_indices,
                 defined_function_indices,
                 loop_stack,
+                scratch_local,
+                return_data_fn_index,
             );
             body.instruction(&Instruction::Br(0));
             loop_stack.pop();
